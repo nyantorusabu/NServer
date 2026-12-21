@@ -1,0 +1,13 @@
+{
+  "name": "ne-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ne:Hub catalog and verified Ne:Laser score service",
+  "type": "module",
+  "engines": {"node": ">=24.11 <25"},
+  "scripts": {
+    "start": "node src/start.mjs",
+    "test": "node --test --test-concurrency=1 --test-reporter=tap test/*.test.mjs",
+    "maintenance": "node src/maintenance.mjs"
+  }
+}
