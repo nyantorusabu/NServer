@@ -50,9 +50,11 @@ export async function createNServer({origin,appOrigin=origin,dbPath,provider,jud
  if(typeof dbPath!=='string'||!dbPath||!isPinnedJudge(judgeModule))throw new Error('Catalog index and pinned judge required');
  // Fail before opening SQLite or starting a listener if a production dependency is missing.
  await ready(provider,origin,appOrigin);
+ const oauth=provider.nyaitterOAuth;
+ if(oauth&&(!owned(oauth,'authenticate')||!owned(oauth,'handle')))throw new Error('Configured Nyaitter OAuth interface missing');
  const db=openCatalog(dbPath);
  try{
-  const auth=async req=>verifiedSession(await provider.authenticate(req));
+  const auth=async req=>verifiedSession(await (oauth?oauth.authenticate(req):provider.authenticate(req)));
   const publishedCatalog= catalogPublishedRankSource(db);
   const live=s=>{
    if(!publishedCatalog(s))return false;
@@ -76,6 +78,8 @@ export async function createNServer({origin,appOrigin=origin,dbPath,provider,jud
     try{await ready(provider,origin,appOrigin);return reply(200,{ready:true})}
     catch{return reply(503,{ready:false})}
    }
+   if(['/api/auth/nyaitter/start','/api/auth/nyaitter/callback','/api/auth/nyaitter/logout'].includes(p))
+    return oauth?oauth.handle(req):err(503,'AUTH_UNAVAILABLE','Nyaitterへの接続は未設定です。');
    if(p==='/api/hub/catalog'||p.startsWith('/api/hub/catalog/')||['/api/hub/session','/api/hub/storage','/api/hub/review-queue'].includes(p)){
     try{
      if(await provider.authorizeCatalogRead(req)!==true)return err(403,'FORBIDDEN','表示する権限がありません。');

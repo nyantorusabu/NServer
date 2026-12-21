@@ -28,7 +28,7 @@ const startBody=loc=>({assetRevision:loc.assetRevision,chartDigest:loc.chartDige
 const hub='/api/hub/catalog';
 const boards='/api/v1/scoreboards';
 
-async function driver(t,{appOrigin}={}){
+async function driver(t,{appOrigin,nyaitterOAuth}={}){
  assert.ok(wasm,'Set NSERVER_TEST_JUDGE_WASM to the verified local Ne:Laser WASM; no substitute is bundled.');
  const bytes=await readFile(wasm),judge=await pinnedJudgeModule(bytes,baseline);
  const dir=await mkdtemp(join(tmpdir(),'nserver-loopback-')),index=join(dir,'index.sqlite');
@@ -38,9 +38,9 @@ async function driver(t,{appOrigin}={}){
  const actors={creator:account(11),reviewer:account(12,['catalog:review']),player:account(13)};
  const tokens=Object.fromEntries(Object.keys(actors).map(k=>[k,randomUUID()]));
  const state={ready:true,downloads:true,rank:true,video:true,previewReads:true,invocations:0};
- const provider={
+ const provider={nyaitterOAuth,
   ready:async({application})=>({ready:state.ready,application,capabilities}),
-  authenticate:async req=>{const pair=Object.entries(tokens).find(([,v])=>req.headers.get('cookie')==='fixture='+v);return pair?actors[pair[0]]:null;},
+  authenticate:async req=>{if(nyaitterOAuth)assert.fail('Legacy provider must not be an auth fallback');const pair=Object.entries(tokens).find(([,v])=>req.headers.get('cookie')==='fixture='+v);return pair?actors[pair[0]]:null;},
   authorizeCatalogRead:async()=>true,authorizeScoreRead:async()=>state.previewReads,
   authorizeRelease:async()=>state.downloads,isRankRevisionAllowed:()=>state.rank,
   authorizeVideo:async({videoId:requested,owner})=>state.video&&requested===videoId&&owner===actors.creator.id,
@@ -153,4 +153,20 @@ test('configured split origins protect API and constrain credentialed browser pr
  assert.deepEqual(rating.rating,{average:4,count:1});
  const noAuth=await req(hub,{headers:{origin:appOrigin}});
  assert.equal(noAuth.status,200);assert.equal(noAuth.headers.get('vary'),'Origin');assert.equal(noAuth.headers.get('access-control-allow-origin'),appOrigin);
+});
+
+test('NServer mounts only configured OAuth entrypoints and never falls back after logout/revocation',async t=>{
+ const appOrigin='https://game.nyaitter.jp';
+ const hits=[];
+ const nyaitterOAuth={
+  async authenticate(){return null;},
+  async handle(request){hits.push(new URL(request.url).pathname);return Response.json({ok:true});}
+ };
+ const {req,json}=await driver(t,{appOrigin,nyaitterOAuth});
+ const bare=await json(await req('/api/hub/session',{headers:{origin:appOrigin}},'creator'),200);
+ assert.deepEqual(bare,{user:null});
+ const action=await req('/api/auth/nyaitter/start',{method:'POST'});
+ assert.equal(action.status,200);assert.equal(action.headers.get('access-control-allow-origin'),appOrigin);
+ const other=await req('/api/auth/nyaitter/unknown',{method:'POST'});
+ assert.equal(other.status,404);assert.deepEqual(hits,['/api/auth/nyaitter/start']);
 });

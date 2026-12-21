@@ -6,7 +6,7 @@ const rootRule=new RegExp('^/api/hub/catalog/'+work+'(?:/(file|rating|review|ver
 const rankRule=new RegExp('^/api/v1/scoreboards/'+hash+'/entries(?:/[1-9][0-9]*/replay)?$');
 function supportedMethods(path){
  if(['/api/hub/session','/api/hub/storage','/api/hub/review-queue','/api/v1/scoreboards'].includes(path)||rankRule.test(path))return ['GET'];
- if(['/api/v1/ranked-play','/api/v1/score-submissions'].includes(path))return ['POST'];
+ if(['/api/auth/nyaitter/start','/api/auth/nyaitter/logout','/api/v1/ranked-play','/api/v1/score-submissions'].includes(path))return ['POST'];
  if(path==='/api/hub/catalog')return ['GET','POST'];
  const root=rootRule.exec(path);
  if(root)return root[1]==='versions'?['GET','POST']:root[1]==='rating'?['GET','PUT']:root[1]==='review'?['POST']:['GET'];
