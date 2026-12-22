@@ -18,7 +18,7 @@ const secure=c=>{assert.match(c,/^__Host-ne-/);assert.match(c,/; Path=\/; Secure
 const serverOrigin=async handler=>{const s=createServer(handler).listen(0,'127.0.0.1');await once(s,'listening');return [s,'http://127.0.0.1:'+s.address().port]};
 const reply=(res,status,body)=>{res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(body));};
 async function wire(t){
- let upstreamStatus=200,tokenScopes=grant,infoScopes=grant,recognizedApp=registered,frontRedirect=consent+'#nyaitter-auth?request_id='+id;
+ let upstreamStatus=200,infoActor=83,tokenScopes=grant,infoScopes=grant,recognizedApp=registered,frontRedirect=consent+'#nyaitter-auth?request_id='+id;
  let now=1797890000000,current=null,tokenUses=0,infoUses=0;
  const [provider,remote]=await serverOrigin(async(req,res)=>{
   const chunks=[];for await(const c of req)chunks.push(c);
@@ -40,7 +40,7 @@ async function wire(t){
   }
   assert.equal(req.url,'/server/api/nyaitter-auth/userinfo');assert.equal(req.method,'GET');assert.equal(req.headers.authorization,'Bearer '+bearer);
   infoUses++;
-  return reply(res,upstreamStatus,{success:true,user:{id:83,name:'Fixture author'},scopes:infoScopes,app_id:recognizedApp});
+  return reply(res,upstreamStatus,{success:true,user:{id:infoActor,name:'Fixture author'},scopes:infoScopes,app_id:recognizedApp});
  });
  const auth=createNyaitterAppAuth({apiOrigin:api,appOrigin:app,issuerOrigin:issuer,consentBase:consent,appId:registered,
   apiToken:appSecret,now:()=>now,fetcher:(u,opt)=>{assert.equal(new URL(u).origin,issuer);assert.equal(opt.redirect,'error');return fetch(remote+new URL(u).pathname,opt)}});
@@ -60,7 +60,7 @@ async function wire(t){
  const login=async()=>{const r=await finalize(await open());assert.equal(r.status,303);assert.equal(r.headers.get('location'),app+'/');assert.equal(cookies(r).length,2);return pair(cookies(r)[1]);};
  const session=c=>req('/api/hub/session',{headers:{origin:app,cookie:c}});
  return {auth,req,start,finalize,open,login,session,get tokenUses(){return tokenUses},get infoUses(){return infoUses},
-  set tokenScopes(v){tokenScopes=v},set infoScopes(v){infoScopes=v},set recognizedApp(v){recognizedApp=v},set upstreamStatus(v){upstreamStatus=v},
+  set infoActor(v){infoActor=v},set tokenScopes(v){tokenScopes=v},set infoScopes(v){infoScopes=v},set recognizedApp(v){recognizedApp=v},set upstreamStatus(v){upstreamStatus=v},
   set frontRedirect(v){frontRedirect=v},move:delta=>now+=delta};
 }
 test('Nyaitter exact scoped PKCE consent, fixed return, separate host cookies and live revoke',async t=>{
@@ -134,4 +134,32 @@ test('mounted Game start stores the fixed game return in the existing single-use
  const refused=await d.finalize(await c(),{error:'access_denied',next:'https://invalid.example'});
  assert.equal(refused.headers.get('location'),fixed);assert.equal(cookies(refused).length,1);
  const hub=await d.finalize(await d.open());assert.equal(hub.headers.get('location'),app+'/');
+});
+
+test('profile login exposes no storage capability or review permission',async t=>{
+ const d=await wire(t),cookie=await d.login();
+ const {user}=await (await d.session(cookie)).json();
+ assert.deepEqual(Object.keys(d.auth).sort(),['authenticate','handle']);
+ assert.deepEqual(user.scopes,[]);assert.deepEqual(user.roles,[]);
+ assert.equal(JSON.stringify(user).includes(bearer),false);
+});
+
+test('reject a broader token grant before userinfo or session creation',async t=>{
+ const d=await wire(t);
+ d.tokenScopes=[...grant,'storage:access'];
+ const r=await d.finalize(await d.open());
+ assert.equal(r.status,303);assert.equal(d.tokenUses,1);assert.equal(d.infoUses,0);
+ assert.equal(cookies(r).length,1);assert.match(cookies(r)[0],/^__Host-ne-flow=.*Max-Age=0$/);
+});
+
+test('an account change blocks login and permanently invalidates a live session',async t=>{
+ const d=await wire(t);
+ d.infoActor=84;
+ assert.equal(cookies(await d.finalize(await d.open())).length,1);
+ d.infoActor=83;
+ const cookie=await d.login();
+ d.infoActor=84;
+ assert.deepEqual(await (await d.session(cookie)).json(),{user:null});
+ d.infoActor=83;
+ assert.deepEqual(await (await d.session(cookie)).json(),{user:null});
 });

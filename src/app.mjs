@@ -94,7 +94,7 @@ export async function createNServer({origin,appOrigin=origin,dbPath,provider,jud
   relay=scratchRelay?createScratchRelay({...scratchRelay,now,db}):null;
   const discovery=relay?createMapDiscovery({db,scratch:relay,authorizeCatalogRead:req=>provider.authorizeCatalogRead(req),authorizeRelease:allowedRelease,now}):null;
   const auth=async req=>verifiedSession(await (oauth?oauth.authenticate(req):provider.authenticate(req)));
-  const gameSettings=createGameSettings({db,nus:provider.settingsNus?.port??provider.nus,origin:appOrigin,authenticate:auth,enabled:oauth?.usesStableSubject===true&&oauth.usesHubStorageScope===true});
+  const gameSettings=createGameSettings({db,nus:provider.settingsNus?.port??provider.nus,origin:appOrigin,authenticate:auth,enabled:oauth?.usesStableSubject===true&&oauth.usesAppStorageScope===true});
   const publishedCatalog= catalogPublishedRankSource(db);
   const live=s=>{
    if(!publishedCatalog(s))return false;

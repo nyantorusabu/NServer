@@ -15,7 +15,7 @@ const deny=()=>new Error('Nyaitter authorization not available');
 const noCache={'cache-control':'private, no-store','referrer-policy':'no-referrer','x-content-type-options':'nosniff'};
 const json=(status,data)=>Response.json(data,{status,headers:noCache});
 const cookie=(name,value,maxAge)=>name+'='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+maxAge;
-const stable=v=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v);
+const strictlyScoped=scopes=>Array.isArray(scopes)&&scopes.length===SCOPE.length&&SCOPE.every(s=>scopes.includes(s));
 const loss=[400,401,403,404,423];
 
 function exactHttps(input,{originOnly=true}={}){
@@ -58,11 +58,7 @@ function appPermission(raw){
 }
 
 export function createNyaitterAppAuth({apiOrigin,appOrigin,issuerOrigin,consentBase,appId,apiToken,
- grantFor=async()=>null,fetcher=globalThis.fetch,now=Date.now,bindPrivateNus,catalogReviewers=false}={}){
- if(typeof catalogReviewers!=='boolean'||catalogReviewers&&!bindPrivateNus)throw TypeError('Invalid catalog authority');
- if(bindPrivateNus!==undefined && typeof bindPrivateNus!=='function')throw TypeError('Invalid server-side NUS integration');
- const scoped=Boolean(bindPrivateNus),requested=scoped?[...SCOPE,'app-storage:ne-hub']:SCOPE;
- const strictlyScoped=scopes=>Array.isArray(scopes)&&scopes.length===requested.length&&requested.every(s=>scopes.includes(s));
+ grantFor=async()=>null,fetcher=globalThis.fetch,now=Date.now}={}){
  const host=exactHttps(apiOrigin),front=exactHttps(appOrigin),issuer=exactHttps(issuerOrigin);
  const consent=exactHttps(consentBase,{originOnly:false});
  const returnUrl=front.origin+'/',gameReturn=front.origin+'/play/013/#account',callbackUrl=host.origin+callback;
@@ -91,8 +87,7 @@ export function createNyaitterAppAuth({apiOrigin,appOrigin,issuerOrigin,consentB
   if(!upstream.ok)throw deny();
   const data=await boundedJson(upstream);
   if(data?.success!==true||data.app_id!==appId||!strictlyScoped(data.scopes))return null;
-  const user=projection(data.user);
-  if(scoped){if(!stable(data.subject))return null;user.id=data.subject}return user;
+  return projection(data.user);
  }
  function issued(body,cookies){
   const headers=new Headers(noCache);
@@ -111,7 +106,7 @@ export function createNyaitterAppAuth({apiOrigin,appOrigin,issuerOrigin,consentB
   flows.set(key,{verifier,state,destination,expiresAt});
   try{
    const upstream=await responseAt('initiate',{method:'POST',signal:req.signal,body:{
-    app_id:appId,api_token:apiToken,name:'Ne:Hub',redirect_uri:callbackUrl,state,scopes:[...requested],
+    app_id:appId,api_token:apiToken,name:'Ne:Hub',redirect_uri:callbackUrl,state,scopes:[...SCOPE],
     code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256'
    }});
    if(!upstream.ok)throw deny();
@@ -145,7 +140,7 @@ export function createNyaitterAppAuth({apiOrigin,appOrigin,issuerOrigin,consentB
    if(token?.success!==true||!strictlyScoped(token.granted_scopes)||token.token_type!=='Bearer'||!nyToken.test(token.access_token??''))
     return issued(destination,[clear]);
    const approved=projection(token.user),live=await userinfo(token.access_token);
-   if(!live||live.actorId!==approved.actorId||scoped&&(!stable(token.subject)||live.id!==token.subject))return issued(destination,[clear]);
+   if(!live||live.id!==approved.id||live.actorId!==approved.actorId)return issued(destination,[clear]);
    req.signal.throwIfAborted();
    const previous=cookieValue(req,SESSION);
    if(previous)sessions.delete(hash(previous));
@@ -168,25 +163,10 @@ export function createNyaitterAppAuth({apiOrigin,appOrigin,issuerOrigin,consentB
    sessions.delete(key);return null;
   }
   const rights=appPermission(await grantFor({actorId:fresh.actorId,id:fresh.id,sessionId:session.sessionId,request}));
-  if(catalogReviewers){
-   const p=new URL(request.url).pathname;
-   const checks=p==='/api/hub/session'||p==='/api/hub/review-queue'||p.startsWith('/api/hub/catalog/');
-   rights.roles=checks&&await bindPrivateNus(session.bearer,fresh.id).isReviewer({})?['catalog:review']:[];
-  }
   if(sessions.get(key)!==session||session.expiresAt<=now())return null;
   return {...fresh,...rights,sessionId:session.sessionId};
  }
- // Scoped provider passes only a per-request, limited NUS port: bearer never enters app/session JSON or SQLite.
- async function privateGrant(request,fn){
-  // Bind without re-fetching userinfo here; the settings route authenticates every request
-  // and the remote binary service validates this grant at each operation, including cleanup.
-  const h=cookieValue(request,SESSION),current=h?sessions.get(hash(h)):null;
-  if(!current||current.expiresAt<=now())throw Object.assign(new Error('NUS_DENIED'),{code:'NUS_DENIED'});
-  return fn(bindPrivateNus(current.bearer,current.userId));
- }
- return Object.freeze({authenticate,...(scoped?{usesStableSubject:true,usesHubStorageScope:true,privateGrant,withPrivateNus:async(request,fn)=>{
-   try{return await privateGrant(request,fn)}catch(e){if(e?.code==='NUS_DENIED')return json(401,{error:{code:'LOGIN_REQUIRED'}});throw e}
-  }}:{}),async handle(request){
+ return Object.freeze({authenticate,async handle(request){
   const url=new URL(request.url);
   if(url.origin!==host.origin)return json(403,{error:{code:'BAD_ORIGIN'}});
   if(url.pathname===start||url.pathname===startGame){
