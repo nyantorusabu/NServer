@@ -1,4 +1,9 @@
 # Ne:Server Tasks
+
+## 2026-12-22 JST の dev 復元
+
+専用認可・NUS・検索・リレー・投稿・採点と17項目の設定互換を統合。ローカル37件成功、実サービス接続は未確認。 現在の起点と再現方法は [HANDOFF.md](HANDOFF.md) を参照。以下には統合前の履歴も含む。
+
 - [x] Build isolated standalone integration from exact catalog 7c300947 + NODENOTE 1115562 and score 7216f593 (+ exact same-origin ranked-play route 82a7ee5). One Map hash implementation; metadata version and exact archive/audio/replay stay separate.
 - [x] Wire one authoritative index, app-scoped NUS binary dependency, approved audio injection, publisher/distribution and trusted session gates. No mock or old score handler on server boot. Explicit exact-version registration/recovery maintenance only, no public administration bypass.
 - [ ] Verify live authorized provider readiness, NUS app binary quota/readback/invalidation, official OAuth start/return, proxy routing/security headers, approved public audio egress isolation, reverse-proxy timeouts, locked database backup/restore, resource/load/retention and real proof with auth before any public rollout.
