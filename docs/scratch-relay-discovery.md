@@ -1,6 +1,6 @@
 # Scratch public relay and unified Map discovery
 
-**Stage:** isolated candidate. No DNS, production services, OAuth registration or Scratch account access changed. The public relay is enabled only by `NSERVER_SCRATCH_RELAY=1` on an otherwise provisioned Ne:Server. Proxy only these paths; public frontend Origin stays `https://game.nyaitter.jp`, separate API Host `https://ne-api.nyaitter.jp`. Other application Origins are not added.
+**Stage:** isolated candidate. No DNS, production services, OAuth registration or Scratch account access changed. The public relay is enabled only by `NSERVER_SCRATCH_RELAY=1` on an otherwise provisioned Ne:Server. Proxy only these paths; public frontend Origin stays `https://game.nyaitter.jp`, separate API Host `https://ne-api.nyaitter.jp`. `https://013.nyaitter.jp` may read only the anonymous Scratch and Map discovery endpoints. Cookies, Authorization, writes and other credentialed routes remain unavailable to that origin. Test with `node --test test/legacy-relay-origin.test.mjs` before enabling the route.
 
 ## Public API
 
