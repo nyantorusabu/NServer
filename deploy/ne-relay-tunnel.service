@@ -1,0 +1,16 @@
+[Unit]
+Description=Ne:Server API tunnel
+After=ne-relay.service network-online.target
+Wants=ne-relay.service network-online.target
+[Service]
+DynamicUser=yes
+LoadCredential=token:/etc/ne-relay/tunnel-token
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run --token-file ${CREDENTIALS_DIRECTORY}/token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
