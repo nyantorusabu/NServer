@@ -119,3 +119,19 @@ test('deny app/scope downgrade, invalid consent, expired or wrong flow; reject e
  assert.equal(done.status,200);assert.match(cookies(done)[0],/Max-Age=0$/);assert.deepEqual(await (await d.session(session)).json(),{user:null});
  session=await d.login();d.move(3_601_000);assert.deepEqual(await (await d.session(session)).json(),{user:null});
 });
+
+test('mounted Game start stores the fixed game return in the existing single-use flow',async t=>{
+ const d=await wire(t),path=stem+'start-game',fixed=app+'/play/013/#account';
+ const entry=()=>d.req(path,{method:'POST',headers:{origin:app}});
+ const cross=await d.req(path,{method:'OPTIONS',headers:{origin:app,'access-control-request-method':'POST'}});
+ assert.equal(cross.status,204);
+ const bad=await d.req(path+'?redirect=https://invalid.example',{method:'POST',headers:{origin:app}});
+ assert.equal(bad.status,400);
+ const c=async()=>pair(cookies(await entry())[0]);
+ const flow=await c(),success=await d.finalize(flow);
+ assert.equal(success.headers.get('location'),fixed);assert.equal(cookies(success).length,2);
+ assert.equal((await d.finalize(flow)).headers.get('location'),app+'/');
+ const refused=await d.finalize(await c(),{error:'access_denied',next:'https://invalid.example'});
+ assert.equal(refused.headers.get('location'),fixed);assert.equal(cookies(refused).length,1);
+ const hub=await d.finalize(await d.open());assert.equal(hub.headers.get('location'),app+'/');
+});

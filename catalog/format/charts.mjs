@@ -116,19 +116,24 @@ export async function readScratchAudio(file,name){
 export function scratchChartRows(project) {
   const stage=project?.targets?.find(x=>x?.isStage);
   const main=project?.targets?.find(x=>x?.name==='main');
-  const list=Object.values(stage?.lists??{}).find(x=>Array.isArray(x)&&x[0]==='譜面データ/charts')
-    ??Object.values(main?.lists??{}).find(x=>Array.isArray(x)&&x[0]==='songsdata');
+  const modern=Object.values(stage?.lists??{}).find(x=>Array.isArray(x)&&x[0]==='譜面データ/charts');
+  const list=modern??Object.values(main?.lists??{}).find(x=>Array.isArray(x)&&x[0]==='songsdata');
   const rows=list?.[1];
   if(!Array.isArray(rows))throw Error('Re:LASERのMapリストがありません。');
   if(rows.length>MAX_ROWS)throw Error('Mapの行数の上限を超えています。');
-  return {rows,main};
+  return {rows,main,schema:modern?'stage/譜面データ/charts':'main/songsdata'};
 }
 
 export function parseProject(project,{preserveModReferences=true,includeEmpty=false}={}) {
-  const {rows,main}=scratchChartRows(project);
+  const {rows,main,schema}=scratchChartRows(project);
   const mods=project.targets.map(x=>x?.name).filter(n=>typeof n==='string' && /^MOD-/i.test(n));
-  const legacy=Object.values(main?.variables??{}).some(x=>Array.isArray(x)&&x[0]==='Editor-TIM');
-  const charts=parseRows(rows,{legacy,preserveModReferences,includeEmpty});
+  const variables=Object.values(main?.variables??{});
+  const legacy=variables.some(x=>Array.isArray(x)&&x[0]==='Editor-TIM');
+  const value=variables.find(x=>Array.isArray(x)&&x[0]==='%version')?.[1];
+  const numericVersion=typeof value==='string'||typeof value==='number'?String(value).trim():'';
+  const version=/^\d{1,3}(?:\.\d{1,3}){1,2}$/.test(numericVersion)?numericVersion:null;
+  const eventWarnings={total:0,examples:[]};
+  const charts=parseRows(rows,{legacy,preserveModReferences,includeEmpty,eventWarnings});
   const music=project.targets.find(x=>x?.name==='MUSIC');
   const sounds=music ? music.sounds : main?.sounds;
   const soundIndex=new Map(),declaredSounds=new Set();
@@ -147,7 +152,9 @@ export function parseProject(project,{preserveModReferences=true,includeEmpty=fa
     if(member)embeddedAudio[chart.songRow]=member;
     else if(declaredSounds.has(name))invalidAudio.add(chart.songRow);
   }
-  return {charts,mods,embeddedAudio,invalidAudio:[...invalidAudio]};
+  return {charts,mods,embeddedAudio,invalidAudio:[...invalidAudio],scratchSource:{
+    schema,version,legacyHeightScale:legacy?2:1,soundTarget:music?'MUSIC':'main',eventWarnings
+  }};
 }
 
 // RustLaser's own data-only .rlmap v1. This is not an upstream Re:LASER format.
@@ -171,23 +178,44 @@ export async function readRustLaserMap(file) {
   } catch {throw Error('.rlmap をUTF-8のJSONとして読み込めません。');}
   if(data?.kind!=='rustlaser-map'||data.version!==1||!Array.isArray(data.project?.targets))
     throw Error('対応する .rlmap v1 ではありません。');
-  const {charts}=parseProject(data.project,{includeEmpty:true});
+  const {charts,scratchSource}=parseProject(data.project,{includeEmpty:true});
   if(!charts.length)throw Error('対応する4キーMapがありません。');
   const title=(typeof data.title==='string'?data.title:file.name.slice(0,-6))
     .replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,180).replace(/[\uD800-\uDBFF]$/u,'')
     ||charts[0].title;
   // Local JSON has no archive members. Do not imply audio, costume or Mod support.
-  return {title,charts,mods:[],embeddedAudio:Object.create(null)};
+  return {title,charts,mods:[],embeddedAudio:Object.create(null),scratchSource};
 }
 
-function finite(x) { return typeof x==='string' && x.trim()!=='' && Number.isFinite(Number(x)); }
+function finite(x) { return (typeof x==='string'&&x.trim()!==''||typeof x==='number')&&Number.isFinite(Number(x)); }
+const boundedBeat=x=>finite(x)&&Math.abs(Number(x))<=10000;
+const normalizedWord=x=>typeof x==='string'?x.trim().toLowerCase():'';
+const timeRange=(start,duration)=>boundedBeat(start)&&finite(duration)&&Number(duration)>=0&&
+  Number(duration)<=1e6&&Number.isFinite(Number(start)+Number(duration));
+export function validCameraRow(row){
+  if(!Array.isArray(row)||!timeRange(row[0],row[1]))return false;
+  const mode=normalizedWord(row[2]),explicit=mode==='res'||mode==='abs';
+  const values=row.slice(explicit?3:2);
+  // Modern 2.17 retains full and shortened res offsets; bare res is valid.
+  return values.length<=6&&(explicit||finite(values[0]))&&values.every(n=>explicit&&typeof n==='string'&&!n.trim()||finite(n)&&Math.abs(Number(n))<=1e100);
+}
+export function validColorRow(row){
+  if(!Array.isArray(row)||!timeRange(row[0],row[1])||row.length<3||row.length>5)return false;
+  return row.slice(2).every(v=>['null','clear','res'].includes(normalizedWord(v))||
+    finite(v)&&Number(v)>=0&&Number(v)<=0xffffffff);
+}
+function eventIssue(report,row,kind,reason){
+  if(!report)return;
+  report.total++;
+  if(report.examples.length<8)report.examples.push({row:row+1,kind,reason});
+}
 function originalLabel(op,displayKey,sortKey){
   const raw=op.slice(1),label=raw.split(':').at(-1);
   // Keep presentation unchanged. The original sort compares the raw list
   // cell (including color/decoration directives), not the rendered label.
   return raw===label?{[displayKey]:label}:{[displayKey]:label,[sortKey]:raw};
 }
-export function parseRows(rows,{legacy=false,preserveModReferences=true,includeEmpty=false}={}) {
+export function parseRows(rows,{legacy=false,preserveModReferences=true,includeEmpty=false,eventWarnings=null}={}) {
   const heightScale=legacy?2:1;
   if(rows.length>MAX_ROWS)throw Error('Mapの行数の上限を超えています。');
   let song=null,chart=null,head=0,guideLinks=0;
@@ -202,37 +230,49 @@ export function parseRows(rows,{legacy=false,preserveModReferences=true,includeE
       chart={...song, ...originalLabel(op,'difficulty','sortDifficulty'), level:a??'', notes:[], tempo:[], speed:[], colors:[], camera:[], guides:[], edges:[], missingLinks:0};
       charts.push(chart); head=i; guideLinks=0;
     } else if(chart){
-      if(op.toLowerCase()==='mod'){
+      const kind=normalizedWord(op);
+      if(!kind)continue;
+      if(kind==='mod'){
         // Original main x} → b; retains the ID separately from notes.
         // Keep it as data; loading a chart does not execute a Scratch Mod.
-        if(preserveModReferences&&a?.trim()&&a.length<=512){
-          chart.modReferences??=[];
-          if(chart.modReferences.length>=128)throw Error('譜面のMod参照数が上限を超えています。');
-          chart.modReferences.push(a.trim());
-        }
+        if(a?.trim()&&a.length<=512){
+          if(preserveModReferences){
+            chart.modReferences??=[];
+            if(chart.modReferences.length>=128)throw Error('譜面のMod参照数が上限を超えています。');
+            chart.modReferences.push(a.trim());
+          }
+        }else eventIssue(eventWarnings,i,kind,'invalid');
         continue;
       }
-      if(op==='line'){
-        // Keep one-based row ordinals even if a guide point is malformed.
+      if(kind==='line'){
+        // Keep one-based guide ordinals even if a guide point is malformed.
         const links=parts[4];
-        if(links && links.toLowerCase()!=='null')guideLinks+=links.split(',').length;
+        if(links&&normalizedWord(links)!=='null')guideLinks+=links.split(',').length;
         if(guideLinks>MAX_ROWS)throw Error('ガイド線のリンク数が上限を超えています。');
         chart.guides.push(parts.slice(1));
+        if(![a,b,c].every(boundedBeat))eventIssue(eventWarnings,i,kind,'invalid');
         continue;
       }
-      if(!finite(a)||Math.abs(+a)>10000)continue;
-      if(op==='bpm'&&finite(b)&&+b>0&&+b<=1000)chart.tempo.push([+a,+b]);
-      else if(op==='spd'&&finite(b)){
-        // Original main b%/aff stores the raw multiplier. Its MS2Z integration
-        // multiplies the full signed value; 99999/999999 are authored jumps.
-        // Preserve authored 12-digit rates too; only reject magnitudes
-        // that leave no credible headroom for downstream floating-point math.
-        if(Math.abs(+b)>1e100)throw Error('Mapの速度値が対応範囲を超えています。');
-        chart.speed.push([+a,+b]);
+      if(kind==='cam'||kind==='col'){
+        const cells=parts.slice(1),accept=kind==='cam'?validCameraRow:validColorRow;
+        if(accept(cells))chart[kind==='cam'?'camera':'colors'].push(cells);
+        else eventIssue(eventWarnings,i,kind,'invalid');
+        continue;
       }
-      else if(op==='cam')chart.camera.push(parts.slice(1));
-      else if(op==='col')chart.colors.push(parts.slice(1));
-      else if(finite(op)&&Math.abs(+op)<=10000&&finite(b)&&finite(c)&&Math.abs(+a)<=1e6&&+c>0&&+c<=1e6&&Math.abs(+b*heightScale)<=1e6){
+      if(kind==='bpm'||kind==='spd'){
+        if(!boundedBeat(a)||!finite(b)||kind==='bpm'&&(+b<=0||+b>1000)){
+          eventIssue(eventWarnings,i,kind,'invalid');continue;
+        }
+        // MS2Z integrates the full signed speed, including authored jump rates.
+        if(kind==='spd'&&Math.abs(+b)>1e100)throw Error('Mapの速度値が対応範囲を超えています。');
+        chart[kind==='spd'?'speed':'tempo'].push([+a,+b]);
+        continue;
+      }
+      if(!finite(op)){
+        eventIssue(eventWarnings,i,'unknown','unsupported');
+        continue;
+      }
+      if(boundedBeat(op)&&boundedBeat(a)&&finite(b)&&finite(c)&&Math.abs(+a)<=1e6&&+c>0&&+c<=1e6&&Math.abs(+b*heightScale)<=1e6){
         chart.notes.push({beat:+op,lane:+a,height:+b*heightScale,width:+c,id:i-head,links:(parts[4]??'').toLowerCase()==='null'?[]:parts.slice(4).filter(finite).map(Number)});
       }
     }

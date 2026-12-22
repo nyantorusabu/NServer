@@ -1,8 +1,8 @@
-import {REPLAY_JUDGE_VERSION,replayChartDigest} from '../web/replay.mjs';
+import {REPLAY_JUDGE_VERSION,NOTE_REPLAY_JUDGE_VERSION,replayChartDigest} from '../web/replay.mjs';
 import {mapContentHash} from '../web/map-hash.mjs';
 import {SCORE_SUBMISSION_ROUTE,SCORE_PUBLIC_AUDIENCE,SCORE_SUBMISSION_MAX_BYTES,submissionReplay,validRankedChartId} from '../web/score-submission.mjs';
-import {MAP_SCORE_SCHEMA,MAP_SCORE_START_ROUTE,validMapHash,validRankRevision,validPlayTicket} from '../web/map-score-submission.mjs';
-import {SCORE_WRITE_SCOPE,reply,Invalid,fail,keys,boundedJson,validateScoreReplay,isPinnedJudge,rejudge,digest} from './handler.mjs';
+import {MAP_SCORE_SCHEMA,MAP_SCORE_START_ROUTE,validMapHash,validRankRevision,validPlayTicket,rankReleaseSelection} from '../web/map-score-submission.mjs';
+import {SCORE_WRITE_SCOPE,reply,Invalid,fail,keys,boundedJson,validateScoreReplay,isPinnedJudge,supportsReplayJudge,rejudge,digest} from './handler.mjs';
 import {snapshotOverview,overviewFields,unpackOverview} from './overview.mjs';
 
 const BOARD='/api/v1/scoreboards';
@@ -16,19 +16,25 @@ const validActor=id=>Number.isSafeInteger(id)&&id>0;
 const validSession=id=>typeof id==='string'&&id.length>0&&id.length<=256;
 
 async function verifyReplay(judgeModule,r,revision){
-  if(r.chartDigest!==revision.chart_digest||r.judgeVersion!==REPLAY_JUDGE_VERSION)fail(422,'chart_revision_unavailable');
+  if(r.chartDigest!==revision.chart_digest)fail(422,'chart_revision_unavailable');
   const chart=JSON.parse(revision.chart_json);
   if(await replayChartDigest(chart)!==revision.chart_digest||await mapContentHash(chart)!==revision.map_hash)
     fail(422,'chart_revision_unavailable');
   const summary=rejudge(judgeModule,chart,r);
-  const wire=submissionReplay(r);
+  const wire=submissionReplay(r,{allowNote:true});
   wire.result=summary;
   const replayJson=JSON.stringify(wire),replayDigest=await digest(encoder.encode(replayJson));
   return {summary,replayJson,replayDigest,chartDigest:r.chartDigest};
 }
 
-export function createMapScoreService({gameOrigin,authenticate,authorizeRead,judgeModule,store}={}){
+export function createMapScoreService({gameOrigin,authenticate,authorizeRead,judgeModule,store,withCurrentReleases,enableNoteJudge=false}={}){
   const writeConfigured=!!gameOrigin&&typeof authenticate==='function'&&isPinnedJudge(judgeModule)&&!!store;
+  const noteReady=enableNoteJudge===true&&supportsReplayJudge(judgeModule,NOTE_REPLAY_JUDGE_VERSION);
+  const ensureMode=mode=>{
+    if(mode!==REPLAY_JUDGE_VERSION&&mode!==NOTE_REPLAY_JUDGE_VERSION)fail(422,'unsupported_judge');
+    if(mode===NOTE_REPLAY_JUDGE_VERSION&&!noteReady)fail(503,'judge_unavailable');
+    return mode;
+  };
   const readConfigured=typeof authorizeRead==='function'&&!!store;
   async function verifiedSession(request){
     const auth=await authenticate(request);
@@ -36,16 +42,17 @@ export function createMapScoreService({gameOrigin,authenticate,authorizeRead,jud
     if(!Array.isArray(auth.scopes)||!auth.scopes.includes(SCORE_WRITE_SCOPE))fail(403,'score_scope_required');
     return auth;
   }
+  const live=(criteria,fn)=>withCurrentReleases?withCurrentReleases(store.sourceCandidates(criteria),fn):fn();
   const readAllowed=async request=>readConfigured&&!!(await authorizeRead(request));
   return {
     get ready(){return writeConfigured&&readConfigured;},
     // Internal integration seam, not a mounted route. Call from the trusted, exact-version
     // play startup flow after resolving the actual distribution source. No local recording is sent.
-    async beginRankedPlay(request,revisionId){
+    async beginRankedPlay(request,revisionId,replayJudgeVersion=REPLAY_JUDGE_VERSION){
       if(!writeConfigured)fail(503,'not_configured');
       if(request.headers.get('origin')!==gameOrigin)fail(403,'origin_not_allowed');
       const auth=await verifiedSession(request);
-      const play=store.beginRankedPlay({actorId:auth.actorId,sessionId:auth.sessionId,revisionId});
+      const play=await live({revisionId},()=>store.beginRankedPlay({actorId:auth.actorId,sessionId:auth.sessionId,revisionId,replayJudgeVersion:ensureMode(replayJudgeVersion)}));
       if(!play)fail(404,'not_found');
       return play;
     },
@@ -53,7 +60,7 @@ export function createMapScoreService({gameOrigin,authenticate,authorizeRead,jud
     async boardState({mapHashes,request}){
       if(!readConfigured)fail(503,'not_configured');
       if(!await readAllowed(request))return [];
-      return [...store.boardState(mapHashes)];
+      return live({mapHashes},()=>[...store.boardState(mapHashes)]);
     },
     async fetch(request){
       const url=new URL(request.url), p=url.pathname;
@@ -65,10 +72,15 @@ export function createMapScoreService({gameOrigin,authenticate,authorizeRead,jud
           if(!writeConfigured)fail(503,'not_configured');
           if(request.headers.get('origin')!==gameOrigin)fail(403,'origin_not_allowed');
           const {actorId,sessionId}=await verifiedSession(request);
-          const fingerprint=await boundedJson(request,512);
-          if(!keys(fingerprint,['assetRevision','chartDigest','audioDigest'])||!Object.values(fingerprint).every(validMapHash))
+          const fingerprint=await boundedJson(request,768);
+          const fields=['assetRevision','chartDigest','audioDigest'];
+          const explicit=Object.hasOwn(fingerprint??{},'judgeVersion');
+          const hasRelease=Object.hasOwn(fingerprint??{},'release'),release=hasRelease?rankReleaseSelection(fingerprint.release):null;
+          if(!keys(fingerprint,[...fields,...explicit?['judgeVersion']:[],...hasRelease?['release']:[]])||
+             !fields.every(f=>validMapHash(fingerprint[f]))||hasRelease&&!release)
             fail(422,'chart_revision_unavailable');
-          const play=store.beginRankedPlay({actorId,sessionId,fingerprint});
+          const replayJudgeVersion=ensureMode(explicit?fingerprint.judgeVersion:REPLAY_JUDGE_VERSION);
+          const play=await live({fingerprint,release},()=>store.beginRankedPlay({actorId,sessionId,fingerprint,release,replayJudgeVersion}));
           if(!play)fail(404,'chart_revision_unavailable');
           return reply(201,play);
         }
@@ -84,12 +96,13 @@ export function createMapScoreService({gameOrigin,authenticate,authorizeRead,jud
              !validRankRevision(b.revisionId)||!validPlayTicket(b.playTicket))fail(422,'unsupported_submission');
           if(!keys(b.overview,overviewFields)||overviewFields.some(k=>typeof b.overview[k]!=='string'||b.overview[k].length>1024))
             fail(422,'invalid_overview');
-          const r=validateScoreReplay(b.replay), play={actorId,sessionId,revisionId:b.revisionId,playTicket:b.playTicket};
+          const replayJudgeVersion=ensureMode(b.replay.judgeVersion);
+          const r=validateScoreReplay(b.replay,{allowNote:noteReady}), play={actorId,sessionId,revisionId:b.revisionId,playTicket:b.playTicket,replayJudgeVersion};
           if(!store.checkedPlay(play))fail(422,'chart_revision_unavailable');
-          const revision=store.visibleRevision(b.revisionId);
+          const revision=await live({revisionId:b.revisionId},()=>store.visibleRevision(b.revisionId));
           if(!revision||revision.map_hash!==b.mapHash)fail(422,'chart_revision_unavailable');
           const verified=await verifyReplay(judgeModule,r,revision);
-          const {id,created}=store.commitVerified({...play,...verified,mapHash:b.mapHash,overview:snapshotOverview(b.overview)});
+          const {id,created}=await live({revisionId:b.revisionId},()=>store.commitVerified({...play,...verified,mapHash:b.mapHash,overview:snapshotOverview(b.overview)}));
           return reply(created?201:200,{ok:true,mapHash:b.mapHash,submissionId:id});
         }
         if(request.method!=='GET')fail(405,'get_required');
@@ -97,17 +110,23 @@ export function createMapScoreService({gameOrigin,authenticate,authorizeRead,jud
         if(!await readAllowed(request))fail(403,'view_not_allowed');
         const [limit,offset]=pageSize(url);
         const page=(rows,key,extra={})=>reply(200,{...extra,[key]:rows.slice(0,limit),nextOffset:rows.length>limit?offset+limit:null});
-        if(p===BOARD)return page(store.boards(limit+1,offset),'scoreboards');
+        const judges=url.searchParams.getAll('judge');
+        if(judges.length>1||judges.length&&judges[0]!=='note'&&judges[0]!=='lane')fail(400,'invalid_judge');
+        const mode=judges[0]==='note'?NOTE_REPLAY_JUDGE_VERSION:REPLAY_JUDGE_VERSION;
+        if(p===BOARD){ensureMode(mode);return page(await live({},()=>store.boards(limit+1,offset,mode)),'scoreboards',
+          mode===NOTE_REPLAY_JUDGE_VERSION?{replayJudgeVersion:mode}:{});}
         const path=p.slice(BOARD.length+1).split('/');
         const [mapHash,route,id,read]=path;
         if(!validMapHash(mapHash)||route!=='entries')fail(404,'not_found');
         if(path.length===2){
-          const data=store.entries(mapHash,limit+1,offset);
+          ensureMode(mode);const data=await live({mapHashes:[mapHash]},()=>store.entries(mapHash,limit+1,offset,mode));
           if(!data)fail(404,'not_found');
-          return page(data.entries,'entries',{mapHash,rankedChartId:mapHash,overview:data.overview});
+          return page(data.entries,'entries',{mapHash,rankedChartId:mapHash,overview:data.overview,...mode===NOTE_REPLAY_JUDGE_VERSION&&{replayJudgeVersion:mode},
+            ...noteReady&&{replayJudgeVersions:[REPLAY_JUDGE_VERSION,NOTE_REPLAY_JUDGE_VERSION]}});
         }
         if(path.length!==4||read!=='replay'||!/^[1-9]\d{0,15}$/.test(id)||!Number.isSafeInteger(+id))fail(404,'not_found');
-        const data=store.replay(mapHash,+id);
+        if(judges.length)fail(400,'invalid_judge');
+        const data=await live({mapHashes:[mapHash]},()=>store.replay(mapHash,+id));
         if(!data)fail(404,'not_found');
         return reply(200,data);
       }catch(e){

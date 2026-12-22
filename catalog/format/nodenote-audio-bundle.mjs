@@ -1,4 +1,5 @@
 import {storedZip} from './beatmap-archive.mjs';
+import {ndntCharts} from './ndnt-playable.mjs';
 import {previewNodenoteData} from './nodenote-data-preview.mjs';
 
 export const nodenoteMapMaxBytes=10_000_000;
@@ -24,7 +25,9 @@ export function inspectNodenoteChart(bytes){
   if(!view.difficulties.length)throw Error();
   let lastEventMs=0;
   for(const difficulty of view.difficulties)lastEventMs=Math.max(lastEventMs,difficulty.endMs);
-  return Object.freeze({chartId:view.sourceId,beatZeroMs:view.beatZeroMs,lastEventMs});
+  let gameReady=false;
+  try{gameReady=ndntCharts(data).charts.length>0}catch{} // A valid NDNT need not convert to Ne:Laser.
+  return Object.freeze({chartId:view.sourceId,beatZeroMs:view.beatZeroMs,lastEventMs,gameReady});
  }catch{throw invalidChart()}
 }
 

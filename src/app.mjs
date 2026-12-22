@@ -1,15 +1,19 @@
+import {createScratchRelay,isScratchRelayPath} from './scratch-relay.mjs';
+import {createMapDiscovery,DISCOVERY_ROUTE,RECENT_ROUTE,DETAIL_ROUTE} from './map-discovery.mjs';
+import {createGameSettings,GAME_SETTINGS} from './game-settings.mjs';
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
 import {withOriginPolicy} from './origin-policy.mjs';
 import {nodeHttp} from '../catalog/http.mjs';
-import {catalogHandler,openCatalog,readPublishedExactRelease,recoverCatalogWrites} from '../catalog/catalog.mjs';
+import {catalogHandler,openCatalog,readPublishedExactRelease,recoverCatalogWrites,backfillMapDiscovery,refreshNodenoteGameReadiness} from '../catalog/catalog.mjs';
 import {readRustLaserMap,readScratchAudio} from '../catalog/format/charts.mjs';
 import {readBeatmapPackage,readPackagedAudio} from '../catalog/format/package-formats.mjs';
 import {bindHubPackageBounds} from '../catalog/format/package-zip.mjs';
 import {catalogPublishedRankSource} from '../score-service/catalog-source.mjs';
 import {createMapScoreStore,MAX_CHART_BYTES} from '../score-service/map-score-store.mjs';
 import {createMapScoreService} from '../score-service/map-score-service.mjs';
-import {isPinnedJudge,reply} from '../score-service/handler.mjs';
-import {REPLAY_JUDGE_VERSION,replayChartDigest} from '../web/replay.mjs';
+import {isPinnedJudge,supportsReplayJudge,reply} from '../score-service/handler.mjs';
+import {REPLAY_JUDGE_VERSION,NOTE_REPLAY_JUDGE_VERSION,replayChartDigest} from '../web/replay.mjs';
 import {mapContentHash} from '../web/map-hash.mjs';
 
 export const APP_NAMESPACE='ne-hub';
@@ -26,7 +30,11 @@ export function canonicalOrigin(value,{allowLoopback=false}={}){
  return u;
 }
 async function ready(provider,origin,appOrigin){
- if(required.some(method=>!owned(provider,method))||['quota','put','get','discard'].some(method=>!owned(provider?.nus,method)))
+ const hasCatalog=provider?.catalogNus;
+ if(required.some(method=>!owned(provider,method))||
+    (hasCatalog?['health','visible','ownerQuota','ownerPut','ownerGet','ownerDiscard','reviewerGet','publish','reject','publicGet'].some(m=>!owned(hasCatalog,m))||
+     !owned(provider?.settingsNus?.port,'quota')||!owned(provider.settingsNus,'handle'):
+     ['quota','put','get','discard'].some(method=>!owned(provider?.nus,method))))
   throw new Error('Production provider interface missing');
  let timer;
  const signal=AbortSignal.timeout(15_000);
@@ -44,32 +52,64 @@ function verifiedSession(s){
 }
 
 // Captures configured services only; it does not create fake sessions, provision credentials or expose an admin route.
-export async function createNServer({origin,appOrigin=origin,dbPath,provider,judgeModule,allowLoopback=false,now=Date.now}={}){
+export async function createNServer({origin,appOrigin=origin,dbPath,provider,judgeModule,scratchRelay,nodenoteGameBridge=false,requireNoteJudge=false,allowLoopback=false,now=Date.now}={}){
  const uri=canonicalOrigin(origin,{allowLoopback});
  canonicalOrigin(appOrigin,{allowLoopback});
+ if(scratchRelay!==undefined&&(!scratchRelay||typeof scratchRelay!=='object'||Array.isArray(scratchRelay)||
+    !allowLoopback&&(origin!=='https://ne-api.nyaitter.jp'||appOrigin!=='https://game.nyaitter.jp')))
+  throw Error('Scratch relay requires the pinned Ne:Server and Ne:Hub origins');
+ if(typeof nodenoteGameBridge!=='boolean'||nodenoteGameBridge&&!allowLoopback&&
+     (origin!=='https://ne-api.nyaitter.jp'||appOrigin!=='https://game.nyaitter.jp'))throw Error('NDNT bridge requires the pinned Ne: origins');
  if(typeof dbPath!=='string'||!dbPath||!isPinnedJudge(judgeModule))throw new Error('Catalog index and pinned judge required');
+ if(typeof requireNoteJudge!=='boolean'||requireNoteJudge&&!supportsReplayJudge(judgeModule,NOTE_REPLAY_JUDGE_VERSION))
+  throw new Error('The EA Note judge must be pinned before serving');
  // Fail before opening SQLite or starting a listener if a production dependency is missing.
  await ready(provider,origin,appOrigin);
  const oauth=provider.nyaitterOAuth;
  if(oauth&&(!owned(oauth,'authenticate')||!owned(oauth,'handle')))throw new Error('Configured Nyaitter OAuth interface missing');
  const db=openCatalog(dbPath);
+ let relay;
  try{
+  const nus=provider.catalogNus??provider.nus;
+  const catalogBound=!!provider.catalogNus,isLive=new AsyncLocalStorage();
+  const resolve=db.prepare(`SELECT i.id,i.version,i.size,i.digest,v.parent_id,v.root_id FROM items i
+    JOIN work_versions v ON v.item_id=i.id WHERE v.root_id=? AND i.version=? AND i.digest=? AND i.status='published'`);
+  const trustKey=s=>JSON.stringify([s.itemId,s.itemVersion,s.assetRevision]);
+  async function allowedRelease(args){
+   if(await provider.authorizeRelease(args)!==true)return false;
+   if(!catalogBound||args.operation==='publish')return true;
+   const q=args.source,row=resolve.get(q.itemId,q.itemVersion,q.assetRevision);
+   if(!row||q.operationId&&q.operationId!==row.id)return false;
+   try{return await nus.visible({operationId:row.id,release:{root:row.root_id,version:row.version,parent:row.parent_id,size:row.size,digest:row.digest}})===true}
+   catch(e){if(['NUS_NOT_FOUND','NUS_DENIED'].includes(e?.code))return false;throw e;}
+  }
+  async function runLive(sources,fn){
+   if(!catalogBound)return fn();
+   const uniq=[...new Map(sources.filter(x=>provider.isRankRevisionAllowed(x)===true).map(x=>[trustKey(x),x])).entries()],seen=new Set();
+   for(let i=0;i<uniq.length;i+=4)await Promise.all(uniq.slice(i,i+4).map(async ([k,source])=>{
+    if(await allowedRelease({source,operation:'rank-source'})===true)seen.add(k);
+   }));
+   return isLive.run(seen,fn);
+  }
+  relay=scratchRelay?createScratchRelay({...scratchRelay,now,db}):null;
+  const discovery=relay?createMapDiscovery({db,scratch:relay,authorizeCatalogRead:req=>provider.authorizeCatalogRead(req),authorizeRelease:allowedRelease,now}):null;
   const auth=async req=>verifiedSession(await (oauth?oauth.authenticate(req):provider.authenticate(req)));
+  const gameSettings=createGameSettings({db,nus:provider.settingsNus?.port??provider.nus,origin:appOrigin,authenticate:auth,enabled:oauth?.usesStableSubject===true&&oauth.usesHubStorageScope===true});
   const publishedCatalog= catalogPublishedRankSource(db);
   const live=s=>{
    if(!publishedCatalog(s))return false;
    const allowed=provider.isRankRevisionAllowed(s);
    if(allowed&&typeof allowed.then==='function')void Promise.resolve(allowed).catch(()=>{});
-   return allowed===true;
+   return allowed===true&&(!catalogBound||isLive.getStore()?.has(trustKey(s))===true);
   };
   const store=createMapScoreStore(db,{isPublishedRevision:live,now});
-  const scores=createMapScoreService({gameOrigin:appOrigin,authenticate:auth,authorizeRead:r=>provider.authorizeScoreRead(r),judgeModule,store});
+  const scores=createMapScoreService({gameOrigin:appOrigin,authenticate:auth,authorizeRead:r=>provider.authorizeScoreRead(r),judgeModule,store,withCurrentReleases:catalogBound?runLive:undefined,enableNoteJudge:requireNoteJudge});
   const acquire=async args=>{
    if(await provider.authorizeVideo({videoId:args.videoId,owner:args.owner,application:APP_NAMESPACE,signal:args.signal})!==true)throw new Error('Approved distribution required');
    return provider.acquireNodenoteAudio(args);
   };
-  const catalog=catalogHandler({db,origin:appOrigin,authenticate:auth,nus:provider.nus,now,boardState:scores.boardState,
-   authorizeRelease:args=>provider.authorizeRelease(args),acquireNodenoteAudio:acquire});
+  const catalog=catalogHandler({db,origin:appOrigin,authenticate:auth,nus,now,boardState:scores.boardState,nodenoteGameBridge,
+   authorizeRelease:allowedRelease,acquireNodenoteAudio:acquire});
   const core=async req=>{
    const url=new URL(req.url),p=url.pathname;
    if(url.origin!==origin)return err(400,'BAD_ORIGIN','要求先を確認してください。');
@@ -78,8 +118,13 @@ export async function createNServer({origin,appOrigin=origin,dbPath,provider,jud
     try{await ready(provider,origin,appOrigin);return reply(200,{ready:true})}
     catch{return reply(503,{ready:false})}
    }
-   if(['/api/auth/nyaitter/start','/api/auth/nyaitter/callback','/api/auth/nyaitter/logout'].includes(p))
+   if(['/api/auth/nyaitter/start','/api/auth/nyaitter/start-game','/api/auth/nyaitter/callback','/api/auth/nyaitter/logout'].includes(p))
     return oauth?oauth.handle(req):err(503,'AUTH_UNAVAILABLE','Nyaitterへの接続は未設定です。');
+   if(p===DISCOVERY_ROUTE||p===RECENT_ROUTE||p===DETAIL_ROUTE||isScratchRelayPath(p)){
+    if(!relay)return err(503,'RELAY_NOT_CONFIGURED','譜面中継は未設定です。');
+    return p===DISCOVERY_ROUTE||p===RECENT_ROUTE||p===DETAIL_ROUTE?discovery(req):relay.handle(req);
+   }
+   if(p===GAME_SETTINGS)return provider.settingsNus?provider.settingsNus.handle(req,()=>gameSettings.handle(req)):gameSettings.handle(req);
    if(p==='/api/hub/catalog'||p.startsWith('/api/hub/catalog/')||['/api/hub/session','/api/hub/storage','/api/hub/review-queue'].includes(p)){
     try{
      if(await provider.authorizeCatalogRead(req)!==true)return err(403,'FORBIDDEN','表示する権限がありません。');
@@ -101,7 +146,7 @@ export async function createNServer({origin,appOrigin=origin,dbPath,provider,jud
   async function registerCatalogRevision({itemId,itemVersion,ordinal,signal}={}){
    if(!idPattern.test(itemId??'')||typeof itemVersion!=='string'||!itemVersion||itemVersion.length>64||
       !Number.isSafeInteger(ordinal)||ordinal<0)throw new Error('A specific public work, version and ordinal are required');
-   const release=await readPublishedExactRelease({db,nus:provider.nus,itemId,itemVersion,authorizeRelease:a=>provider.authorizeRelease(a),signal});
+   const release=await readPublishedExactRelease({db,nus,itemId,itemVersion,authorizeRelease:allowedRelease,signal});
    if(!release)throw new Error('Reviewed exact revision is not available');
    const known=release.charts.find(c=>c.ordinal===ordinal);
    if(!known)throw new Error('Map is not ranked-compatible');
@@ -129,12 +174,14 @@ export async function createNServer({origin,appOrigin=origin,dbPath,provider,jud
    signal?.throwIfAborted();
    const source={itemId,itemVersion,ordinal,format,assetRevision,mapHash,audioDigest,chartDigest,judgeVersion:REPLAY_JUDGE_VERSION,
     revisionId:sha(JSON.stringify([itemId,itemVersion,ordinal,assetRevision,chartDigest,audioDigest])),
-    overview:{title:chart.title,author:release.author,difficulty:chart.difficulty},engine:'ne013',hasMods:false,approved:true,chart};
-   if(!live(source))throw new Error('Reviewed exact revision was withdrawn');
-   return store.registerRevision(source);
+    catalogTitle:release.title,overview:{title:chart.title,author:release.author,difficulty:chart.difficulty},engine:'ne013',hasMods:false,approved:true,chart};
+   return runLive([source],()=>{if(!live(source))throw new Error('Reviewed exact revision was withdrawn');return store.registerRevision(source);});
   }
-  return Object.freeze({fetch,server,registerCatalogRevision,beginRankedPlay:(req,revisionId)=>scores.beginRankedPlay(req,revisionId),
+  return Object.freeze({fetch,server,refreshScratchDiscovery:relay?.refresh,registerCatalogRevision,beginRankedPlay:(req,revisionId,replayJudgeVersion)=>scores.beginRankedPlay(req,revisionId,replayJudgeVersion),
+   backfillMapDiscovery:args=>backfillMapDiscovery({...args,db,nus,authorizeRelease:allowedRelease}),
+   refreshNodenoteGameReadiness:args=>refreshNodenoteGameReadiness({...args,db,nus,authorizeRelease:allowedRelease}),
+   reconcileGameSettings:opts=>gameSettings.recover(opts),
    purgeExpiredRankedTickets:()=>store.purgeExpiredTickets(),
-   reconcileCatalogWrites:()=>recoverCatalogWrites(db,provider.nus,{writersQuiesced:true}),close:()=>db.close()});
- }catch(error){db.close();throw error;}
+   reconcileCatalogWrites:()=>recoverCatalogWrites(db,nus,{writersQuiesced:true}),close:()=>{relay?.close();db.close()}});
+ }catch(error){relay?.close();db.close();throw error;}
 }

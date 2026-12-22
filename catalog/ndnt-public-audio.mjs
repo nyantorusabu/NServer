@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {isAbsolute,join} from 'node:path';
 import {NdntBundleError,nodenoteMediaType,nodenoteWatchUrl,nodenoteMapMaxBytes} from './format/nodenote-audio-bundle.mjs';
 
-const noAudio=()=>new NdntBundleError(422,'NDNT_AUDIO_UNAVAILABLE','制限なく取得できる許可済みの公開音源がありません。');
+const noAudio=()=>new NdntBundleError(422,'NDNT_AUDIO_UNAVAILABLE','制限なく取得できる公開音源がありません。');
 const refused=()=>new NdntBundleError(422,'NDNT_AUDIO_NOT_APPROVED','この動画の音源を取得・配布できることを確認できません。');
 const tooLong=()=>new NdntBundleError(504,'NDNT_AUDIO_TIMEOUT','音源の取得が時間内に完了しませんでした。');
 const tooLarge=()=>new NdntBundleError(413,'TOO_LARGE','楽曲を含むZIPがMapまたはアプリ領域の上限を超えます。');

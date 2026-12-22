@@ -13,7 +13,8 @@ import {fixtureChart,fixtureMedia,fixtureTone,videoId} from './fixtures/ndnt-med
 import {writeNativeMap} from '../catalog/format/native-map.mjs';
 import {parseRows} from '../catalog/format/charts.mjs';
 import {inspectPackageZip,readPackageZipMember} from '../catalog/format/package-zip.mjs';
-import {REPLAY_JUDGE_VERSION} from '../web/replay.mjs';
+import {REPLAY_JUDGE_VERSION,NOTE_REPLAY_JUDGE_VERSION} from '../web/replay.mjs';
+import {fixturePack} from './fixtures/pack-score.mjs';
 
 const wasm=process.env.NSERVER_TEST_JUDGE_WASM;
 const baseline='ecc85b71e054d51da5bb3fdcc5e0ed388b5f91a60fad8a1fc8f2c7aea48e7b0f';
@@ -28,9 +29,10 @@ const startBody=loc=>({assetRevision:loc.assetRevision,chartDigest:loc.chartDige
 const hub='/api/hub/catalog';
 const boards='/api/v1/scoreboards';
 
-async function driver(t,{appOrigin,nyaitterOAuth}={}){
+async function driver(t,{appOrigin,nyaitterOAuth,noteWasm,requireNoteJudge=false}={}){
  assert.ok(wasm,'Set NSERVER_TEST_JUDGE_WASM to the verified local Ne:Laser WASM; no substitute is bundled.');
- const bytes=await readFile(wasm),judge=await pinnedJudgeModule(bytes,baseline);
+ const bytes=await readFile(noteWasm??wasm);
+ const judge=await pinnedJudgeModule(bytes,noteWasm?'c444148ead947ad25ffe60594a62468831465e5b4eff1d8fefc66bbaa026efcc':baseline);
  const dir=await mkdtemp(join(tmpdir(),'nserver-loopback-')),index=join(dir,'index.sqlite');
  const nus=makeFixtureNus(join(dir,'synthetic-remote.sqlite'));
  let mounted;const server=createServer((req,res)=>mounted.server(req,res)).listen(0,'127.0.0.1');await once(server,'listening');
@@ -48,21 +50,54 @@ async function driver(t,{appOrigin,nyaitterOAuth}={}){
  };
  let retained;
  t.after(async()=>{server.closeAllConnections();await new Promise(r=>server.close(r));retained?.close();nus.close();await rm(dir,{recursive:true,force:true})});
- const wire=opts=>createNServer({origin,appOrigin,dbPath:index,provider,judgeModule:judge,allowLoopback:true,...opts});
+ const wire=opts=>createNServer({origin,appOrigin,dbPath:index,provider,judgeModule:judge,allowLoopback:true,requireNoteJudge,...opts});
  await assert.rejects(wire({provider:undefined}),/provider interface/);await assert.rejects(access(index));
  state.ready=false;await assert.rejects(wire(),/readiness/);await assert.rejects(access(index));state.ready=true;
  mounted=retained=await wire();
  const req=(p,opt={},actor)=>fetch(origin+p,{...opt,headers:{...(opt.method?{origin:appOrigin??origin}:{}),...(actor?{cookie:'fixture='+tokens[actor]}:{}),...opt.headers}});
  const json=async(r,status)=>{const data=await r.json();assert.equal(r.status,status,JSON.stringify(data));return data;};
  const api=(p,method,obj,actor)=>req(p,{method,headers:{'content-type':'application/json'},body:JSON.stringify(obj)},actor);
- const upload=async(file,{title='Work',version='1.0',video,path=''}={})=>{
+ const upload=async(file,{title='Work',version='1.0',video,path='',expectedAccount}={})=>{
   const f=new FormData();for(const [k,v] of Object.entries({kind:'map',title,version,description:'','license':'Synthetic original material',rightsConfirmed:'true'}))f.set(k,v);
-  f.set('file',file);if(path)f.set('baseVersion','1.0');if(video!==undefined)f.set('youtubeVideoId',video);
+  f.set('file',file);if(path)f.set('baseVersion','1.0');if(video!==undefined)f.set('youtubeVideoId',video);if(expectedAccount!==undefined)f.set('expectedAccount',expectedAccount);
   return req(hub+path,{method:'POST',body:f},'creator');
  };
  const review=(url,decision='publish')=>api(url+'/review','POST',{decision,distributionReviewed:true,contentReviewed:true,notes:'Synthetic consent verified'},'reviewer');
- return {req,api,json,upload,review,state,nus,origin,actors,get app(){return mounted;},async reopen(){retained.close();mounted=retained=await wire();}};
+ return {req,api,json,upload,review,state,nus,origin,actors,provider,index,wire,get app(){return mounted;},async reopen(opts){retained.close();mounted=retained=await wire(opts);}};
 }
+test('existing authenticated catalog checks confirmed viewed identity and creator cannot review',async t=>{
+ const d=await driver(t),file=new File([await native('Account bound')],'bound.rlmap');
+ const wrong=await d.json(await d.upload(file,{expectedAccount:'other-subject'}),409);
+ assert.equal(wrong.error.code,'ACCOUNT_CHANGED');
+ assert.equal((await d.req('/api/hub/review-queue',{},'creator')).status,403);
+ const {item}=await d.json(await d.upload(file,{expectedAccount:d.actors.creator.id}),201);
+ const review=await d.json(await d.req('/api/hub/review-queue',{},'reviewer'),200);
+ assert.equal(review.items.length,1);assert.equal(review.items[0].id,item.id);
+ assert.equal((await d.api(hub+'/'+item.id+'/review','POST',{decision:'publish'},'creator')).status,403);
+});
+test('equal Pack bytes do not invent provenance; only exact approved version resolves an explicit selection',async t=>{
+ const d=await driver(t),raw=await native('Identical'),file=new File([fixturePack(await raw.arrayBuffer(),'Same bytes')],'same.rlpack');
+ const publish=async title=>{
+  const {item}=await d.json(await d.upload(file,{title}),201);
+  await d.json(await d.review(hub+'/'+item.id),200);
+  const loc=await d.app.registerCatalogRevision({itemId:item.id,itemVersion:'1.0',ordinal:0});return {item,loc};
+ };
+ const a=await publish('First Work'),b=await publish('Second Work');
+ assert.equal(a.loc.mapHash,b.loc.mapHash);assert.equal(a.loc.assetRevision,b.loc.assetRevision);
+ const start=(body)=>d.api('/api/v1/ranked-play','POST',body,'player');
+ const fingerprints=startBody(a.loc);
+ assert.equal((await start(fingerprints)).status,404);
+ const release={itemId:b.item.id,itemVersion:'1.0',ordinal:0};
+ const ticket=await d.json(await start({...fingerprints,release}),201);
+ assert.equal(ticket.revision.itemId,b.item.id);
+ assert.equal(ticket.source.title,'Second Work');
+ for(const bad of [{...release,ordinal:1},{...release,itemVersion:'12.0'},{...release,itemId:'12345678-accd-11ff-acb1-d3e79e1c08cb'}])
+  assert.equal((await start({...fingerprints,release:bad})).status,404);
+ assert.equal((await start({...fingerprints,audioDigest:'a'.repeat(64),release})).status,404);
+ await d.json(await d.review(hub+'/'+b.item.id+'/versions/1.0','reject'),200);
+ assert.equal((await start({...fingerprints,release})).status,404);
+ assert.equal((await d.json(await start(fingerprints),201)).source.title,'First Work');
+});
 test('NServer production composition on actual loopback: exact public bytes register rating, score and replay',async t=>{
  const d=await driver(t),{req,api,json,upload,review,state}=d;
  assert.deepEqual(await json(await req('/readyz'),200),{ready:true});
@@ -91,6 +126,8 @@ test('NServer production composition on actual loopback: exact public bytes regi
   result:{score:1000000,rank:'AJ',counts:[2,0,0],justPercent:100}};
  const score={schema:'nelaser-map-score-submission/v2',audience:'public-score-and-replay',mapHash:loc.mapHash,revisionId:loc.revisionId,
   playTicket:ticket.playTicket,overview:{title:'Fixture',author:'QA 11',difficulty:'HARD'},replay};
+ const {replay:_,...noReplay}=score;
+ assert.equal((await json(await api('/api/v1/score-submissions','POST',noReplay,'player'),422)).code,'replay_required');
  const receipt=await json(await api('/api/v1/score-submissions','POST',score,'player'),201);
  assert.equal((await json(await api('/api/v1/score-submissions','POST',score,'player'),200)).submissionId,receipt.submissionId);
  const board=boards+'/'+loc.mapHash+'/entries', exactReplay=board+'/'+receipt.submissionId+'/replay';
@@ -169,4 +206,106 @@ test('NServer mounts only configured OAuth entrypoints and never falls back afte
  assert.equal(action.status,200);assert.equal(action.headers.get('access-control-allow-origin'),appOrigin);
  const other=await req('/api/auth/nyaitter/unknown',{method:'POST'});
  assert.equal(other.status,404);assert.deepEqual(hits,['/api/auth/nyaitter/start']);
+});
+
+test('the same new Game WASM preserves Lane and independently rejudges Note XY/hold through live HTTP', {skip:!process.env.NSERVER_TEST_NOTE_JUDGE_WASM||!process.env.NSERVER_TEST_GAME,timeout:25_000},async t=>{
+ const {pathToFileURL}=await import('node:url'),source=process.env.NSERVER_TEST_GAME, noteWasm=process.env.NSERVER_TEST_NOTE_JUDGE_WASM;
+ const mod=name=>import(pathToFileURL(join(source,'web',name+'.mjs')).href);
+ const [game,touch,field,map,percent]=await Promise.all(['replay','note-touch','playfield','map-score-submission','just-percent'].map(mod));
+ for(const name of ['replay','map-score-submission','score-submission'])
+  assert.deepEqual(await readFile(join(source,'web',name+'.mjs')),await readFile(new URL('../web/'+name+'.mjs',import.meta.url)),'same shared wire source');
+ const wasmBytes=await readFile(noteWasm),digest=sha(wasmBytes);
+ assert.equal(digest,'c444148ead947ad25ffe60594a62468831465e5b4eff1d8fefc66bbaa026efcc');
+ assert.equal(await (async()=>{try{
+  await createNServer({origin:'http://127.0.0.1:3030',dbPath:':memory:',allowLoopback:true,provider:{},
+   judgeModule:await pinnedJudgeModule(await readFile(wasm),baseline),requireNoteJudge:true});return false;
+ }catch(e){return e.message.includes('Note judge');}})(),true);
+ const d=await driver(t,{noteWasm,requireNoteJudge:true});
+ const chart=parseRows(['#Exact fixture/120/0','*HARD/5','2/1/0/1/null','2/1/80/1/null','2/2/0/1/null',
+    '3/3/50/1/5','4/4/90/1/null'])[0];
+ const tone=wave(),audio='0'.repeat(32)+'.wav',raw=await writeNativeMap({title:'Exact fixture',charts:[chart],embeddedAudio:{0:audio},files:new Map([[audio,tone]])});
+ const packageFor=async label=>fixturePack(await raw.arrayBuffer(),label);
+ const register=async(label,version)=>{
+  const bytes=await packageFor(label),{item}=await d.json(await d.upload(new File([bytes],'bundle.rlpack'),{title:label,version}),201);
+  await d.json(await d.review(hub+'/'+item.id),200);
+  const loc=await d.app.registerCatalogRevision({itemId:item.id,itemVersion:version,ordinal:0});
+  assert.equal(loc.assetRevision,sha(bytes));assert.equal(loc.audioDigest,sha(tone));return {loc,item};
+ };
+ const a=await register('Reviewed Pack A','1.0'),b=await register('Reviewed Pack B','2.0');
+ assert.equal(a.loc.mapHash,b.loc.mapHash);assert.equal(a.loc.chartDigest,b.loc.chartDigest);assert.notEqual(a.loc.assetRevision,b.loc.assetRevision);
+ const pos=(v,n,z=0)=>v.point([field.laneX(n.lane),n.height*.75,z]).slice(0,2);
+ const projection=field.cameraProjection([-14,130,-200,0,-15,16],480,360);
+ const [ground,high,chord,head,tail]=chart.notes.map((n,index)=>({...n,index,time:n.beat*500}));
+ const view={projection,unit:1,visible:[[ground,0],[high,0],[chord,0]],spans:[]};
+ const choose=(pt,t)=>touch.pickProjectedNote(pt,view,t,133,()=>true,new Set());
+ assert.equal(choose(pos(projection,high),1000),1);
+ assert.equal(choose(pos(projection,ground),1000),0);
+ const [hx]=pos(projection,high),[,gy]=pos(projection,ground);
+ assert.notEqual(choose([hx,gy],1000),1,'same X at the wrong Y misses the raised note');
+ view.spans=[[0,head,-60,tail,60]];
+ const [x,y]=projection.point([field.laneX(3.5),.75*70,0]);
+ const cover=(cx,cy)=>touch.coveredProjectedLinks([{clientX:cx,clientY:cy,note:3}],view,new Set([0]),{left:0,top:0,width:480,height:360},480,360);
+ assert.deepEqual(cover(x,y),[0]);assert.deepEqual(cover(x,y+60),[]);
+ const options={inputOffsetMs:0,skipMs:0,skipBeforeMs:null,sfxOffsetMs:0};
+ const run=async(note,badCoverage=false)=>{
+  const {instance}=await WebAssembly.instantiate(wasmBytes),w=instance.exports;
+  game.loadReplayJudger(w,chart,null);
+  const recorder=game.createReplayRecorder({chartDigest:b.loc.chartDigest,options,noteTouch:note});
+  const tracker=percent.createJustPercentTracker(w.miss_window_ms());
+  const play=(t,h,p,ns=[],ls=[])=>{
+   const ids=note?{notes:ns,links:ls}:undefined;
+   recorder.frame(t,h,p,ids);game.applyReplayInputs(w,t,h,p,ids);
+   for(let i=0;i<w.judgment_count();i++)tracker.add(w.judgment_kind(i),w.judgment_error_ms(i));
+  };
+  play(-2000,0,0);play(1000,note?2:3,note?2:3,note?[choose(pos(projection,high),1000)]:[]);
+  play(1150,0,0);play(1500,note?0:4,note?0:4,note?[3]:[]);
+  for(let t=1520;t<=2000;t+=20)play(t,note?0:12,0,[],note&&!badCoverage?cover(x,y):[]);
+  play(2600,0,0);
+  return recorder.finish(game.replayJudgementSummary(w,tracker.percent()));
+ };
+ const laneReplay=await run(false),noteReplay=await run(true),noHold=await run(true,true);
+ assert.deepEqual(laneReplay.result.counts,[5,0,0]);assert.deepEqual(noteReplay.result.counts,[4,0,1]);assert.ok(noHold.result.counts[2]>noteReplay.result.counts[2]);
+ const send=(path,{method,body})=>d.req(path,{method,body,headers:{'content-type':'application/json'}},'player');
+ const t1=await map.beginMapScore(startBody(a.loc),{noteTouch:false,fetcher:send});
+ const t2=await map.beginMapScore(startBody(b.loc),{noteTouch:true,allowNote:true,fetcher:send});
+ const t3=await map.beginMapScore(startBody(a.loc),{noteTouch:true,allowNote:true,fetcher:send});
+ assert.equal(t2.replayJudgeVersion,NOTE_REPLAY_JUDGE_VERSION);assert.equal(t1.replayJudgeVersion,REPLAY_JUDGE_VERSION);
+ const body=(play,replay)=>({schema:'nelaser-map-score-submission/v2',audience:'public-score-and-replay',mapHash:play.mapHash,
+  revisionId:play.revisionId,playTicket:play.playTicket,overview:{title:'Same Map Title',author:'Fixture',difficulty:'HARD'},replay});
+ assert.equal((await d.json(await d.api('/api/v1/score-submissions','POST',body(t1,noteReplay),'player'),422)).code,'chart_revision_unavailable');
+ const invalid=structuredClone(noteReplay);invalid.frames[1][3]=[999];assert.equal((await d.json(await d.api('/api/v1/score-submissions','POST',body(t2,invalid),'player'),422)).code,'invalid_exact_targets');
+ const wrong=structuredClone(noHold);wrong.result=noteReplay.result;
+ assert.equal((await d.json(await d.api('/api/v1/score-submissions','POST',body(t2,wrong),'player'),422)).code,'score_mismatch');
+ const submit=(ticket,replay)=>map.uploadMapScore(replay,{...ticket,configured:true,publishReplay:true,overview:{title:'Same Map Title',author:'Fixture',difficulty:'HARD'},fetcher:send});
+ const success=[await submit(t1,laneReplay),await submit(t2,noteReplay),await submit(t3,noteReplay)];
+ assert.ok(success.every(r=>r.ok),JSON.stringify(success));
+ assert.equal((await submit(t2,noteReplay)).submissionId,success[1].submissionId);
+ assert.ok(success[0].submissionId<2**52&&success[1].submissionId>2**52);
+ const path=boards+'/'+a.loc.mapHash+'/entries', replayURL=(r)=>path+'/'+r.submissionId+'/replay';
+ const norm=async(path)=>await d.json(await d.req(path),200);
+ assert.deepEqual((await norm(path)).entries.map(x=>x.source.title),['Reviewed Pack A']);
+ assert.deepEqual(new Set((await norm(path+'?judge=note')).entries.map(x=>x.source.version)),new Set(['1.0','2.0']));
+ if(process.env.NSERVER_TEST_HUB_BROWSER){
+  const {exerciseHubBrowser}=await import('./fixtures/hub-note-browser.mjs');
+  await exerciseHubBrowser(d,{mapHash:a.loc.mapHash,noteId:success[1].submissionId,laneId:success[0].submissionId});
+ }
+ const receipt=await norm(replayURL(success[1]));
+ assert.deepEqual(receipt.replay,noteReplay);assert.equal(receipt.source.title,'Reviewed Pack B');
+ assert.equal(receipt.revision.audioDigest,sha(tone));assert.equal(receipt.revision.assetRevision,b.loc.assetRevision);
+ await d.reopen({requireNoteJudge:false});
+ assert.equal((await d.req(path+'?judge=note')).status,503);
+ assert.equal((await norm(path)).entries[0].submissionId,success[0].submissionId);
+ assert.equal((await norm(replayURL(success[1]))).replayJudgeVersion,NOTE_REPLAY_JUDGE_VERSION);
+ const old=await import(pathToFileURL(join(process.env.NSERVER_TEST_LANE_SERVER,'src','app.mjs')).href);
+ const legacyJudge=await (await import(pathToFileURL(join(process.env.NSERVER_TEST_LANE_SERVER,'score-service','handler.mjs')).href)).pinnedJudgeModule(await readFile(wasm),baseline);
+ const rollback=await old.createNServer({origin:d.origin,dbPath:d.index,provider:d.provider,judgeModule:legacyJudge,allowLoopback:true});
+ try{
+   const req=p=>rollback.fetch(new Request(d.origin+p));
+   assert.equal((await (await req(path)).json()).entries[0].submissionId,success[0].submissionId);
+   assert.equal((await req(replayURL(success[1]))).status,404,'Note high receipt never resolves under the older Lane reader');
+ }finally{rollback.close()}
+ await d.reopen({requireNoteJudge:true});
+ await d.json(await d.review(hub+'/'+b.item.id,'reject'),200);
+ assert.equal((await d.req(replayURL(success[1]))).status,404);
+ assert.deepEqual((await norm(path+'?judge=note')).entries.map(x=>x.source.title),['Reviewed Pack A']);
 });

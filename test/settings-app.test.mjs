@@ -1,0 +1,57 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import {randomUUID} from 'node:crypto';
+import {readFile,mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createNServer} from '../src/app.mjs';
+import {pinnedJudgeModule} from '../score-service/handler.mjs';
+import {makeFixtureNus} from './fixtures/nus.mjs';
+import {settingsMedia} from '../web/ne-settings-wire.mjs';
+import {normalizeNeSettings,readNeSettings,neSettingKeys} from '../web/ne-settings-schema.mjs';
+const expected='ecc85b71e054d51da5bb3fdcc5e0ed388b5f91a60fad8a1fc8f2c7aea48e7b0f',front='https://game.nyaitter.jp';
+test('portable settings contract: seventeen keys; normalize legacy layout; never upload unexpected data',()=>{
+ assert.equal(neSettingKeys.length,17);
+ assert.deepEqual(normalizeNeSettings({}),{});assert.deepEqual(normalizeNeSettings({'nelaser-initial-four-count':'1'}),{'nelaser-initial-four-count':'1'});
+ assert.throws(()=>normalizeNeSettings({'nelaser-initial-four-count':'yes'}));
+ assert.deepEqual(normalizeNeSettings({'rustlaser-touch-layout':'dynamic','rustlaser-screen-mode':'full'}),{'rustlaser-touch-layout':'note','rustlaser-screen-mode':'native'});
+ assert.deepEqual(normalizeNeSettings({'rustlaser-touch-layout':'note'}),{'rustlaser-touch-layout':'note'});
+ let local=new Map([['rustlaser-editor-style','nodenote'],['nyaitter-session','private-fixture-not-read']]);
+ const reads=[];assert.deepEqual(readNeSettings({getItem(k){reads.push(k);return local.get(k)??null}}),{'rustlaser-edit-style':'nodenote'});assert.ok(!reads.includes('nyaitter-session'));
+ for(const x of [{'rustlaser-audio-volume':'{"music":100,"sfx":32,"session":"other"}'},{'rustlaser-lane-keys':'["KeyD","KeyF","KeyD","KeyK"]'},{'rustlaser-offset':'600'},{'nelaser-replay-keep':'-1'},{nyaitterToken:'no'},{'nelaser-play-record-v1:123':'no'},JSON.parse('{"__proto__":{"x":"no"}}')])assert.throws(()=>normalizeNeSettings(x),TypeError);
+ assert.deepEqual(normalizeNeSettings({'rustlaser-audio-volume':'{"music":100,"sfx":32}'}),{'rustlaser-audio-volume':'{"music":100,"sfx":32}'});
+});
+test('configured app HTTP entry point through exact game Origin: preflight, cookies, own NUS, no other-user revision and live scope loss',async t=>{
+ const wasm=await readFile(process.env.NSERVER_TEST_JUDGE_WASM);const judge=await pinnedJudgeModule(wasm,expected);
+ const d=await mkdtemp(join(tmpdir(),'settings-api-')),nus=makeFixtureNus(join(d,'fixture-nus.sqlite'));
+ const alice={id:randomUUID(),actorId:10,sessionId:randomUUID(),displayName:'Owner A',roles:[],scopes:[]},bob={...alice,id:randomUUID(),actorId:20,sessionId:randomUUID(),displayName:'Owner B'};
+ let active=true,app;
+ const oauth={usesStableSubject:true,usesHubStorageScope:true,handle:async()=>new Response(null,{status:404}),authenticate:async req=>active?({alice,bob})[req.headers.get('cookie')]??null:null};
+ const provider={nyaitterOAuth:oauth,ready:async()=>({ready:true,application:'ne-hub',capabilities:['nyaitter-authenticated-session','nus-private-binary-app','reviewed-distribution','approved-audio']}),
+  authenticate:async()=>assert.fail('No native-session fallback'),authorizeCatalogRead:async()=>false,authorizeScoreRead:async()=>false,authorizeRelease:async()=>false,isRankRevisionAllowed:()=>false,authorizeVideo:async()=>false,acquireNodenoteAudio:async()=>assert.fail('No media operation'),nus:nus.api};
+ const node=createServer((rq,rs)=>app.server(rq,rs));node.listen(0,'127.0.0.1');await once(node,'listening');
+ const origin='http://127.0.0.1:'+node.address().port,path=origin+'/api/hub/settings';
+ t.after(async()=>{node.closeAllConnections();await new Promise(r=>node.close(r));app?.close();nus.close();await rm(d,{recursive:true,force:true})});
+ const mount=()=>createNServer({origin,appOrigin:front,dbPath:join(d,'index.sqlite'),provider,judgeModule:judge,allowLoopback:true});
+ // Confirm the production route exists, but does not assume an old OAuth adapter's authority.
+ oauth.usesHubStorageScope=false;app=await mount();assert.equal((await fetch(path,{headers:{origin:front,cookie:'alice'}})).status,503);
+ app.close();oauth.usesHubStorageScope=true;app=await mount();
+ const req=(method,who,data,headers={})=>fetch(path,{method,headers:{origin:front,accept:settingsMedia,...(who?{cookie:who}:{}),...((method==='PUT')?{'content-type':'application/json'}:{}),...headers},body:data===undefined?undefined:JSON.stringify(data)});
+ const pre=await req('OPTIONS',null,undefined,{'access-control-request-method':'PUT','access-control-request-headers':'content-type'});
+ assert.equal(pre.status,204);assert.equal(pre.headers.get('access-control-allow-origin'),front);assert.equal(pre.headers.get('access-control-allow-credentials'),'true');
+ assert.equal((await req('OPTIONS',null,undefined,{origin:'https://other.test','access-control-request-method':'PUT'})).status,403);
+ assert.equal((await req('GET')).status,401);assert.deepEqual(await(await req('GET','alice')).json(),{subject:alice.id,settings:null,revision:null});
+ const put=(id,revision,k,v)=>({expectedSubject:id,expectedRevision:revision,settings:{[k]:v}});
+ assert.equal((await req('PUT','bob',put(alice.id,null,'rustlaser-touch-layout','dynamic'))).status,409);
+ const data=put(alice.id,null,'rustlaser-touch-layout','dynamic');data.settings['nelaser-initial-four-count']='1';
+ const ok=await req('PUT','alice',data);assert.equal(ok.status,200);
+ const rev=(await ok.json()).revision;const old=await req('GET','alice',undefined,{accept:'*/*'});assert.match(old.headers.get('vary'),/accept/i);assert.deepEqual((await old.json()).settings,{'rustlaser-touch-layout':'note'});
+ const r=await req('GET','alice');assert.equal(r.headers.get('access-control-allow-credentials'),'true');assert.match(r.headers.get('cache-control'),/no-store/);assert.deepEqual(await r.json(),{subject:alice.id,revision:rev,settings:{'rustlaser-touch-layout':'note','nelaser-initial-four-count':'1'}});
+ assert.equal(nus.count(),1);assert.equal((await req('PUT','alice',put(alice.id,null,'rustlaser-offset','-12'))).status,409);
+ assert.deepEqual(await(await req('GET','bob')).json(),{subject:bob.id,settings:null,revision:null});
+ nus.state.onRead=()=>{active=false};const revoked=await req('PUT','alice',put(alice.id,rev,'rustlaser-offset','-12'));assert.equal(revoked.status,401);assert.equal(nus.count(),1);assert.equal((await req('GET','alice')).status,401);
+ active=true;nus.state.onRead=null;
+ app.close();app=await mount();const retained=await(await req('GET','alice')).json();assert.equal(retained.revision,rev);assert.deepEqual(retained.settings,{'rustlaser-touch-layout':'note','nelaser-initial-four-count':'1'});
+});
