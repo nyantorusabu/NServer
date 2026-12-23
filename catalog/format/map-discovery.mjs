@@ -1,4 +1,5 @@
 import {groupSongs,parseProject,scratchChartRows} from './charts.mjs';
+import {noteLayoutDigest} from './chart-digest.mjs';
 import {inspectNodenoteChart,nodenoteMapMaxBytes} from './nodenote-audio-bundle.mjs';
 
 // Recognition / input contracts, not playback or publication capabilities.
@@ -86,7 +87,15 @@ export function projectMapDiscovery(options={}){
   const sourceRow=song.charts[0].songRow;
   if(song.charts.length>maxChoices)fail('BOUNDS','Too many difficulties for one Map.');
   return {mapId:(packed?'pack:':'row:')+sourceRow,position,sourceRow,title:display(song.title),
-   difficulties:song.charts.map(chart=>({ordinal:ordinals.get(chart),name:display(chart.difficulty),level:display(chart.level)}))};
+   difficulties:song.charts.map(chart=>{
+    // One playable-layout fingerprint per difficulty, computed from the exact
+    // canonical chart. The Pages client merges store-search rows by this
+    // value; it is 16 lowercase hex, or absent when it could not be formed.
+    const digest=noteLayoutDigest(chart);
+    const choice={ordinal:ordinals.get(chart),name:display(chart.difficulty),level:display(chart.level)};
+    if(typeof digest==='string'&&/^[0-9a-f]{16}$/.test(digest))choice.chartDigest=digest;
+    return choice;
+   })};
  });
 }
 
@@ -131,6 +140,10 @@ export function inspectNodenoteDiscovery({source:bytes,revision}={}){
  const difficulties=[];
  for(const [ordinal,choice] of raw.difficulties.entries()){
   if(!choice.nodes.some(note)&&!choice.links.some(note))continue;
+  // NODENOTE difficulties carry no chartDigest: their nodes are timeline
+  // entries in a different shape, not canonical note rows. The Pages client
+  // treats a missing digest as "do not merge", so these rows keep the
+  // current unmerged behaviour instead of merging on a wrong key.
   difficulties.push({ordinal,name:display(choice.name),level:display(choice.level)});
  }
  const maps=difficulties.length?[{mapId:'ndnt:0',position:0,sourceRow:null,title:display(raw.metadata.title),difficulties}]:[];

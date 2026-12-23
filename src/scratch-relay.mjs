@@ -14,6 +14,10 @@ export const ORIGINAL_SHA256='7eff6921b08fdabab94f8c197926375140614bdaf63ad2d5ad
 const pinnedAssets=new Set(['67995dbfb69181574ff3219b5dbc8d29.mp3','55f806f84774057868313f0b7f7ee00f.mp3']);
 const prefix='/api/relay/scratch';
 const maxIndexedMaps=20_000,indexBytes=32*1024*1024;
+// Bump when the stored per-difficulty layout fingerprint (chartDigest)
+// changes. Quicks analyzed without this version are re-analyzed on the
+// next refresh, so a rollout never needs the stored index to be deleted.
+export const CHART_DIGEST_VERSION=1;
 const metadataBytes=1_048_576,projectMax=20*1_048_576,assetMax=24*1_048_576,imageMax=512*1024;
 const remotePage=40,pageSize=24,maxProjects=4000,studioTimeout=50_000;
 const idRe='[1-9][0-9]{0,14}',assetRe='[a-f0-9]{32}\\.(?:svg|png|jpe?g|gif|webp|wav|mp3)';
@@ -66,7 +70,8 @@ function quickValue(raw){
   maps.push(m);
  }
  if(new Set(maps.map(x=>x.mapId)).size!==maps.length)throw upstream();
- return {state,revision:raw.revision,marker:raw.marker,maps};
+ return {state,revision:raw.revision,marker:raw.marker,maps,
+  ...(Number.isSafeInteger(raw.digestVersion)?{digestVersion:raw.digestVersion}:{})};
 }
 function validateStudioCard(row){
  if(!validId(row?.id)||typeof row.title!=='string'||row.title.length>4096||
@@ -237,7 +242,8 @@ export function createScratchRelay({db,fetcher=globalThis.fetch,now=Date.now,pin
        item.raw.metrics={publishedAt:recent.publishedAt??before.publishedAt,loves:recent.loves??before.loves,
         observedAt:recent.observedAt||before.observedAt};
        const marker=metricDate(meta.history?.modified)??'';
-       if(marker&&previous.marker===marker&&revisionOK(previous.revision)&&previous.state!=='pending'){
+       if(marker&&previous.marker===marker&&revisionOK(previous.revision)&&previous.state!=='pending'&&
+         previous.digestVersion===CHART_DIGEST_VERSION){
         item.raw.quick={...previous,state:previous.maps.length?'ready':previous.state==='failed'?'failed':'unsupported'};
         continue;
        }
@@ -345,8 +351,8 @@ export function createScratchRelay({db,fetcher=globalThis.fetch,now=Date.now,pin
    limit.addEventListener('abort',abort,{once:true});
    worker.once('error',abort);worker.once('exit',abort);
    worker.once('message',body=>{
-    if(Array.isArray(body?.maps))finish(true,{state:body.maps.length?'ready':'unsupported',marker,revision,maps:body.maps});
-    else if(body?.invalid===true)finish(true,{state:'failed',marker,revision,maps:[]});
+    if(Array.isArray(body?.maps))finish(true,{state:body.maps.length?'ready':'unsupported',marker,revision,maps:body.maps,digestVersion:CHART_DIGEST_VERSION});
+    else if(body?.invalid===true)finish(true,{state:'failed',marker,revision,maps:[],digestVersion:CHART_DIGEST_VERSION});
     else finish(false);
    });
    if(limit.aborted)abort();

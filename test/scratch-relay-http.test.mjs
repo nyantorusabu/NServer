@@ -157,7 +157,7 @@ test('composed NeServer: durable unified discovery and pinned read-only Scratch 
   assert.equal(match.items[1].key.startsWith('scratch:3005:'),true);
   assert.notEqual(match.items[1].key,match.items[2].key);
   assert.equal(match.items[1].mapKey,'row:0');assert.equal(match.items[2].mapKey,'row:3');
-  assert.deepEqual(match.items[2].difficulties,[{ordinal:1,name:'Expert',level:'12'}]);
+  assert.deepEqual(match.items[2].difficulties,[{ordinal:1,name:'Expert',level:'12',chartDigest:'e76ad6d7da729415'}]);
   assert.equal((await body(await req(match.items[2].mapUrl))).item.key,match.items[2].key);
   assert.equal(match.items[0].downloadUrl,CAT+'/'+neB.id+'/versions/1/file');
   assert.equal(match.items[1].rating,null);

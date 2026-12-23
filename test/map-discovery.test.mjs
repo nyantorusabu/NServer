@@ -22,15 +22,15 @@ const scratch=rows=>({targets:[
  {name:'MUSIC',sounds:[{name:'red:Echo',md5ext:'0'.repeat(32)+'.mp3',data:'must never be opened'}]},
  {name:'MOD-hidden',scripts:[{source:'not to be evaluated'}]},
 ]});
-const choice=(ordinal,name,level)=>({ordinal,name,level});
+const choice=(ordinal,name,level,chartDigest)=>({ordinal,name,level,...(chartDigest?{chartDigest}:{})});
 const expectCode=code=>e=>e instanceof MapDiscoveryError&&e.code===code;
 
 test('Scratch group boundaries preserve same name/timing, chapter order and canonical choice ordinals',()=>{
  const actual=parseMapDiscovery({format:'sb3',source:scratch(rows),revision});
  assert.deepEqual(actual,[
-  {mapId:'row:0',position:0,sourceRow:0,title:'Echo',difficulties:[choice(0,'Easy','2'),choice(1,'Hard','8')]},
-  {mapId:'row:6',position:1,sourceRow:6,title:'Echo',difficulties:[choice(2,'Expert','12')]},
-  {mapId:'row:9',position:2,sourceRow:9,title:'Last Song',difficulties:[choice(3,'Beginner','-')]},
+  {mapId:'row:0',position:0,sourceRow:0,title:'Echo',difficulties:[choice(0,'Easy','2','0a4078ed5654141f'),choice(1,'Hard','8','ccc8304c9f6e2f8e')]},
+  {mapId:'row:6',position:1,sourceRow:6,title:'Echo',difficulties:[choice(2,'Expert','12','4a31e7d5398b412f')]},
+  {mapId:'row:9',position:2,sourceRow:9,title:'Last Song',difficulties:[choice(3,'Beginner','-','393ea837ac8ab20d')]},
  ]);
  assert.equal(mapDiscoveryIdentity(revision,actual[1].mapId),revision+'/row:6');
  assert.notEqual(mapDiscoveryIdentity(revision,actual[1].mapId),mapDiscoveryIdentity(nextRevision,actual[1].mapId));
@@ -83,8 +83,8 @@ test('real Pack v1 and its legacy alias keep equal-named inner members separate 
   const parsed=await readBeatmapPackage(new File([raw],'fixture.'+format));
   const actual=parseMapDiscovery({format,source:parsed,revision:sha(raw)});
   assert.deepEqual(actual,[
-   {mapId:'pack:0',position:0,sourceRow:0,title:'Equal Name',difficulties:[choice(0,'HARD','8')]},
-   {mapId:'pack:1',position:1,sourceRow:1,title:'Equal Name',difficulties:[choice(1,'EXPERT','8')]},
+   {mapId:'pack:0',position:0,sourceRow:0,title:'Equal Name',difficulties:[choice(0,'HARD','8','ccc8304c9f6e2f8e')]},
+   {mapId:'pack:1',position:1,sourceRow:1,title:'Equal Name',difficulties:[choice(1,'EXPERT','8','ccc8304c9f6e2f8e')]},
   ]);
  }
 });
@@ -149,7 +149,7 @@ test('rejects abusive row, choice and aggregate text bounds without emitting par
  assert.throws(()=>projectMapDiscovery({format:'rlmap',parsed:{charts:Array.from({length:40},(_,i)=>({...c(i),title:long}))},revision}),expectCode('BOUNDS'));
  assert.throws(()=>parseMapDiscovery({format:'ndnt',source:ndnt({levels:new Array(difficultiesPerMap+1).fill(null)}),revision}),expectCode('BOUNDS'));
  const safe=projectMapDiscovery({format:'rlmap',parsed:{charts:[{...c(2),title:'A\u0000\u202e <literal>',level:null}]},revision});
- assert.deepEqual(safe,[{mapId:'row:2',position:0,sourceRow:2,title:'A   <literal>',difficulties:[choice(0,'D',null)]}]);
+ assert.deepEqual(safe,[{mapId:'row:2',position:0,sourceRow:2,title:'A   <literal>',difficulties:[choice(0,'D',null,'3c6a5cda55946258')]}]);
 });
 
 
